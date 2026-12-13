@@ -150,11 +150,11 @@ locallens-cli related ~/Documents/report.pdf
 
 Working today: text and PDF search, page citations, PDF Q&A, table extraction, OCR, media captions, related files, filters and the CLI.
 
-Open: Office formats, direct image similarity, audio/video transcription without captions, reranking, multilingual embeddings and clean-machine install testing. The full plan is in [docs/plan.md](docs/plan.md).
+Open: Office formats, direct image similarity, audio/video transcription without captions, reranking, multilingual embeddings and clean-machine install testing.
 
 ## License
 
-[Apache 2.0](LICENSE). LocalLens is an independent project. It is powered by [MLX-One](https://github.com/SSusantAchary/mlx-one) and [MLX](https://github.com/ml-explore/mlx), and uses [BGE-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) (MIT). Third-party notices are in [docs/THIRD_PARTY_LICENSES.md](docs/THIRD_PARTY_LICENSES.md).
+[Apache 2.0](LICENSE). LocalLens is an independent project. It is powered by [MLX-One](https://github.com/SSusantAchary/mlx-one) and [MLX](https://github.com/ml-explore/mlx), and uses [BGE-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) (MIT). See [NOTICE](NOTICE) for third-party notices.
 
 <div align="center">
 
