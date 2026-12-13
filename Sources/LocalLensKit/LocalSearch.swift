@@ -35,6 +35,12 @@ public struct IndexReport: Codable, Sendable {
     public let semanticIssue: String?
 }
 
+public struct IndexProgress: Sendable {
+    public let processed: Int
+    public let total: Int
+    public let embedding: Bool
+}
+
 public enum LocalLensPaths {
     public static let revision = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
     public static var support: URL {
@@ -52,6 +58,7 @@ public actor LocalSearch {
     private let database: Database
     private let worker: (any TextEmbedding)?
     private let lockURL: URL
+    private let databaseURL: URL
     private static let vectorWidth = 384
     private static let model = "BAAI/bge-small-en-v1.5"
     private static let space = "\(model)@\(LocalLensPaths.revision):384:256:plain-v1"
@@ -59,6 +66,7 @@ public actor LocalSearch {
     public init(database: URL, worker: (any TextEmbedding)? = nil) throws {
         self.database = try Database(url: database)
         self.worker = worker
+        databaseURL = database
         lockURL = database.appendingPathExtension("index-lock")
     }
 
@@ -93,6 +101,45 @@ public actor LocalSearch {
         try database.rows("SELECT count(*) FROM files") { Int(sqlite3_column_int64($0, 0)) }.first ?? 0
     }
 
+    public func storageBytes() throws -> Int64 {
+        let size = try databaseURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        let wal = URL(filePath: databaseURL.path + "-wal")
+        let walSize = (try? wal.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        return Int64(size) + Int64(walSize)
+    }
+
+    public func clearEmbeddings() throws {
+        try database.run("DELETE FROM vectors")
+        try database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    }
+
+    public func related(toPath path: String, page: Int? = nil, limit: Int = 12) throws -> [SearchHit] {
+        guard limit > 0 else { return [] }
+        let path = try Documents.canonicalPath(URL(filePath: path))
+        let entries = try database.rows("""
+            SELECT vectors.data FROM vectors
+            JOIN chunks ON chunks.id=vectors.chunk JOIN files ON files.id=chunks.file
+            WHERE vectors.space = ? AND files.path = ?
+            ORDER BY (chunks.page IS ?) DESC, chunks.id
+            LIMIT 4
+            """, [.text(Self.space), .text(path), page.map { .integer(Int64($0)) } ?? .null]) {
+                Database.data($0, 0)
+            }.compactMap { $0 }
+        var centroid = [Float](repeating: 0, count: Self.vectorWidth)
+        for vector in entries where vector.count == Self.vectorWidth * MemoryLayout<Float>.stride {
+            for index in centroid.indices {
+                centroid[index] += vector.withUnsafeBytes {
+                    $0.loadUnaligned(fromByteOffset: index * MemoryLayout<Float>.stride, as: Float.self)
+                }
+            }
+        }
+        let scale = sqrt(centroid.reduce(0) { $0 + $1 * $1 })
+        guard scale.isFinite, scale > 0 else { return [] }
+        var excluded = QueryPredicate()
+        excluded.add("files.path <> ?", [.text(path)])
+        return try semantic(centroid.map { $0 / scale }, limit: min(limit, 100), scope: excluded)
+    }
+
     public static func handlesChange(at path: String, in roots: [String]) -> Bool {
         for root in roots {
             if path == root { return true }
@@ -104,7 +151,8 @@ public actor LocalSearch {
         return false
     }
 
-    public func index(_ source: Source, semantic: Bool = true) async throws -> IndexReport {
+    public func index(_ source: Source, semantic: Bool = true,
+                      progress: (@Sendable (IndexProgress) -> Void)? = nil) async throws -> IndexReport {
         let lock = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard lock >= 0 else { throw SearchFailure("The index lock cannot be opened.") }
         defer { Darwin.close(lock) }
@@ -122,6 +170,8 @@ public actor LocalSearch {
         }
         let known = Dictionary(uniqueKeysWithValues: indexed)
         let paths = Set(candidates.map(\.url.path))
+        let pending = candidates.filter { known[$0.url.path] != $0.fingerprint }
+        progress?(IndexProgress(processed: 0, total: pending.count, embedding: false))
         var updated = 0
         var unavailable = 0
         try database.transaction {
@@ -129,12 +179,20 @@ public actor LocalSearch {
                 try database.run("DELETE FROM files WHERE path=? AND source=?", [.text(path), .text(source.path)])
             }
         }
-        for candidate in candidates where known[candidate.url.path] != candidate.fingerprint {
+        for (index, candidate) in pending.enumerated() {
             try Task.checkCancellation()
+            defer {
+                let done = index + 1
+                if done == 1 || done == pending.count || done.isMultiple(of: 12) {
+                    progress?(IndexProgress(processed: done, total: pending.count, embedding: false))
+                }
+            }
             let chunks: [DocumentChunk]
             do {
                 let extraction = Task.detached(priority: .utility) { try Documents.read(candidate, root: root) }
-                chunks = try await extraction.value
+                chunks = try await withTaskCancellationHandler { try await extraction.value } onCancel: { extraction.cancel() }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 unavailable += 1
                 continue
@@ -143,39 +201,52 @@ public actor LocalSearch {
             try replace(candidate, source: source, chunks: chunks)
             updated += 1
         }
+        if semantic {
+            progress?(IndexProgress(processed: pending.count, total: pending.count, embedding: true))
+        }
         let issue = semantic ? try await indexVectors(source) : nil
         return IndexReport(files: candidates.count, updated: updated, unavailable: unavailable, semanticIssue: issue)
     }
 
-    public func keyword(_ query: String, limit: Int = 30) throws -> [SearchHit] {
-        let bounded = String(query.prefix(500))
-        let terms = bounded.split { !$0.isLetter && !$0.isNumber }.prefix(16)
-        guard !terms.isEmpty, limit > 0 else { return [] }
-        let expression = terms.enumerated().map { index, term in
-            "\"\(term)\"" + (index == terms.count - 1 && term.count >= 2 ? "*" : "")
-        }.joined(separator: " AND ")
+    public func keyword(_ query: String, limit: Int = 30, scope: SearchScope = SearchScope()) throws -> [SearchHit] {
+        try keyword(ParsedSearch(query, scope: scope), limit: limit)
+    }
+
+    private func keyword(_ query: ParsedSearch, limit: Int) throws -> [SearchHit] {
+        guard limit > 0 else { return [] }
+        if query.lexical.isEmpty {
+            guard query.hasFilters else { return [] }
+            return try database.rows("""
+                SELECT files.path, files.source, NULL, '' FROM files
+                WHERE \(query.scope.sql)
+                ORDER BY files.modified DESC, files.path LIMIT ?
+                """, query.scope.values + [.integer(Int64(min(limit, 100)))]) {
+                    Self.hit($0, match: "File")
+                }
+        }
         let hits = try database.rows("""
             SELECT files.path, files.source, chunks.page, snippet(keyword, 1, '', '', '…', 23)
             FROM keyword JOIN chunks ON chunks.id=keyword.rowid JOIN files ON files.id=chunks.file
-            WHERE keyword MATCH ?
+            WHERE keyword MATCH ? AND \(query.scope.sql)
             ORDER BY bm25(keyword, 4, 1), files.path, coalesce(chunks.page, 0)
             LIMIT ?
-            """, [.text(expression), .integer(Int64(min(limit, 100) * 12))]) {
+            """, [.text(query.lexical)] + query.scope.values + [.integer(Int64(min(limit, 100) * 12))]) {
                 Self.hit($0, match: "Keyword", markImageText: true)
             }
         var seen: Set<String> = []
         return Array(hits.filter { seen.insert($0.id).inserted }.prefix(min(limit, 100)))
     }
 
-    public func search(_ query: String, limit: Int = 30, semanticOnly: Bool = false) async throws -> [SearchHit] {
+    public func search(_ query: String, limit: Int = 30, semanticOnly: Bool = false,
+                       scope: SearchScope = SearchScope()) async throws -> [SearchHit] {
+        let parsed = try ParsedSearch(query, scope: scope)
+        guard !parsed.text.isEmpty, limit > 0 else { return try keyword(parsed, limit: limit) }
         guard let worker else { throw SearchFailure("Semantic search is unavailable.") }
-        let query = String(query.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
-        guard !query.isEmpty, limit > 0 else { return [] }
-        let result = try await worker.embed([query], input: .query)
+        let result = try await worker.embed([parsed.text], input: .query)
         let vector = try Self.vectors(from: result, count: 1)[0]
-        let meanings = try semantic(vector, limit: min(limit, 100))
+        let meanings = try semantic(vector, limit: min(limit, 100), scope: parsed.scope)
         if semanticOnly { return meanings }
-        let lexical = try keyword(query, limit: limit)
+        let lexical = try keyword(parsed, limit: limit)
         var ranks: [String: (hit: SearchHit, score: Double)] = [:]
         for (index, hit) in lexical.enumerated() {
             ranks[hit.id] = (hit, 1.15 / Double(index + 21))
@@ -231,8 +302,9 @@ public actor LocalSearch {
     private func replace(_ candidate: DocumentCandidate, source: Source, chunks: [DocumentChunk]) throws {
         try database.transaction {
             try database.run("DELETE FROM files WHERE path=? AND source=?", [.text(candidate.url.path), .text(source.path)])
-            try database.run("INSERT INTO files(source, path, fingerprint) VALUES (?, ?, ?)",
-                             [.text(source.path), .text(candidate.url.path), .text(candidate.fingerprint)])
+            try database.run("INSERT INTO files(source, path, fingerprint, extension, modified) VALUES (?, ?, ?, ?, ?)",
+                             [.text(source.path), .text(candidate.url.path), .text(candidate.fingerprint),
+                              .text(candidate.url.pathExtension.lowercased()), .real(candidate.modified.timeIntervalSinceReferenceDate)])
             let fileID = database.lastID
             for (index, chunk) in ([DocumentChunk(page: nil, text: "")] + chunks).enumerated() {
                 try database.run("INSERT INTO chunks(file, page, text) VALUES (?, ?, ?)",
@@ -278,14 +350,14 @@ public actor LocalSearch {
         }
     }
 
-    private func semantic(_ query: [Float], limit: Int) throws -> [SearchHit] {
+    private func semantic(_ query: [Float], limit: Int, scope: QueryPredicate) throws -> [SearchHit] {
         var best: [String: (hit: SearchHit, score: Float)] = [:]
         var candidate = [Float](repeating: 0, count: Self.vectorWidth)
         try database.forEach("""
             SELECT files.path, files.source, chunks.page, substr(chunks.text, 1, 240), vectors.data
             FROM vectors JOIN chunks ON chunks.id=vectors.chunk JOIN files ON files.id=chunks.file
-            WHERE vectors.space=? ORDER BY chunks.id
-            """, [.text(Self.space)]) { row in
+            WHERE vectors.space=? AND \(scope.sql) ORDER BY chunks.id
+            """, [.text(Self.space)] + scope.values) { row in
             guard let blob = sqlite3_column_blob(row, 4),
                   sqlite3_column_bytes(row, 4) == Self.vectorWidth * MemoryLayout<Float>.stride else { return }
             candidate.withUnsafeMutableBytes { bytes in

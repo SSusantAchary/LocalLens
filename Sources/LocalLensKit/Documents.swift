@@ -12,21 +12,27 @@ struct DocumentChunk: Sendable {
 struct DocumentCandidate: Sendable {
     let url: URL
     let fingerprint: String
+    let modified: Date
 }
 
 enum Documents {
     static let maximumBytes = 12 * 1024 * 1024
     static let imageExtensions = Set(["png", "jpg", "jpeg", "heic", "heif", "tif", "tiff", "webp"])
+    static let codeExtensions: Set<String> = ["swift", "py", "js", "ts", "go", "rs", "c", "cpp", "h", "java", "kt", "rb", "sh", "sql"]
     static let supported = Set(["txt", "md", "markdown", "pdf", "rtf", "csv", "tsv", "json", "yaml", "yml"])
-        .union(imageExtensions)
+        .union(imageExtensions).union(codeExtensions)
     static let excluded = Set(["node_modules", "Library", "vendor", "DerivedData", "__pycache__", "build"])
 
     static func canonicalDirectory(_ url: URL) throws -> URL {
+        URL(filePath: try canonicalPath(url), directoryHint: .isDirectory)
+    }
+
+    static func canonicalPath(_ url: URL) throws -> String {
         guard let path = realpath(url.path, nil) else {
-            throw SearchFailure("The selected folder is unavailable.")
+            throw SearchFailure("The selected item is unavailable.")
         }
         defer { free(path) }
-        return URL(filePath: String(cString: path), directoryHint: .isDirectory)
+        return String(cString: path)
     }
 
     static func scan(_ root: URL) throws -> [DocumentCandidate] {
@@ -50,7 +56,9 @@ enum Documents {
             guard values.isRegularFile == true, let size = values.fileSize, size <= maximumBytes,
                   let modified = values.contentModificationDate, supported.contains(url.pathExtension.lowercased()),
                   !name.hasPrefix("credentials."), !name.hasPrefix("secrets.") else { continue }
-            files.append(DocumentCandidate(url: url, fingerprint: "\(size):\(modified.timeIntervalSinceReferenceDate)"))
+            let readerVersion = url.pathExtension.lowercased() == "pdf" ? ":pdf-ocr-1" : ""
+            files.append(DocumentCandidate(url: url, fingerprint: "\(size):\(modified.timeIntervalSinceReferenceDate)\(readerVersion)",
+                                           modified: modified))
         }
         if let scanError { throw scanError }
         return files.sorted { $0.url.path < $1.url.path }
@@ -84,9 +92,20 @@ enum Documents {
         switch fileExtension {
         case "pdf":
             guard let pdf = PDFDocument(data: data), !pdf.isLocked else { return [] }
-            return (0..<min(pdf.pageCount, 1_000)).flatMap { index in
-                chunks(pdf.page(at: index)?.string ?? "", page: index + 1)
+            var output: [DocumentChunk] = []
+            var scanned = 0
+            for index in 0..<min(pdf.pageCount, 1_000) {
+                try Task.checkCancellation()
+                guard let page = pdf.page(at: index) else { continue }
+                let text = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    output += chunks(text, page: index + 1)
+                } else if scanned < 60, let rendered = pageImage(page) {
+                    scanned += 1
+                    output += chunks(try recognizedText(in: rendered), page: index + 1)
+                }
             }
+            return output
         case "rtf":
             guard let attributed = try? NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.rtf],
                                                            documentAttributes: nil) else { return [] }
@@ -104,11 +123,30 @@ enum Documents {
                                 kCGImageSourceThumbnailMaxPixelSize: 3072] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions) else { return "" }
+        return try recognizedText(in: image)
+    }
+
+    private static func recognizedText(in image: CGImage) throws -> String {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.automaticallyDetectsLanguage = true
         try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
         return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+    }
+
+    private static func pageImage(_ page: PDFPage) -> CGImage? {
+        let rect = page.bounds(for: .cropBox)
+        guard rect.width > 0, rect.height > 0, rect.width.isFinite, rect.height.isFinite else { return nil }
+        let scale = min(3, 2048 / max(rect.width, rect.height))
+        let width = Int(ceil(rect.width * scale))
+        let height = Int(ceil(rect.height * scale))
+        guard let canvas = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                     space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        canvas.setFillColor(gray: 1, alpha: 1)
+        canvas.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        canvas.scaleBy(x: scale, y: scale)
+        page.draw(with: .cropBox, to: canvas)
+        return canvas.makeImage()
     }
 
     private static func decodeUTF16(_ data: Data) -> String? {

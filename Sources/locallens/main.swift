@@ -22,6 +22,10 @@ struct Console {
             try writeJSON(reply.operations ?? [])
         case "sources":
             try await writeJSON(store.sources())
+        case "related":
+            guard args.count == 2 else { throw usage }
+            let url = URL(filePath: args[1]).standardizedFileURL
+            try await writeJSON(store.related(toPath: url.path))
         case "index":
             guard args.count == 2 || (args.count == 3 && args[2] == "--keyword-only") else { throw usage }
             let source = try await store.addSource(URL(filePath: args[1], directoryHint: .isDirectory))
@@ -49,6 +53,7 @@ struct Console {
         SearchFailure("""
             locallens-cli doctor | sources | index <folder> [--keyword-only]
             locallens-cli search <query> [--keyword | --semantic | --hybrid]
+            locallens-cli related <indexed-file>
             """)
     }
 

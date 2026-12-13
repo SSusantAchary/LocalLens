@@ -1,0 +1,84 @@
+{
+  "files": 5,
+  "queries": 8,
+  "success_at_1": 1.0,
+  "success_at_5": 1.0,
+  "mrr": 1.0,
+  "median_cold_process_ms": 701.35,
+  "results": [
+    {
+      "mode": "keyword",
+      "query": "INV-2026-00125",
+      "relevant": [
+        "Expense register.csv"
+      ],
+      "rank": 1,
+      "cold_process_ms": 14.4
+    },
+    {
+      "mode": "keyword",
+      "query": "type:pdf thermocouple",
+      "relevant": [
+        "Workshop Handbook.pdf"
+      ],
+      "page": 2,
+      "rank": 1,
+      "cold_process_ms": 10.9
+    },
+    {
+      "mode": "keyword",
+      "query": "type:image \"GPU temperature warning\"",
+      "relevant": [
+        "Capture.png"
+      ],
+      "rank": 1,
+      "cold_process_ms": 9.9
+    },
+    {
+      "mode": "keyword",
+      "query": "Willow Pass",
+      "relevant": [
+        "Weekend Trail Guide.md"
+      ],
+      "rank": 1,
+      "cold_process_ms": 10.6
+    },
+    {
+      "mode": "hybrid",
+      "query": "type:pdf record the median",
+      "relevant": [
+        "Workshop Handbook.pdf"
+      ],
+      "page": 2,
+      "rank": 1,
+      "cold_process_ms": 1448.2
+    },
+    {
+      "mode": "semantic",
+      "query": "How can I charge my device?",
+      "relevant": [
+        "Device Care.txt"
+      ],
+      "rank": 1,
+      "cold_process_ms": 1388.3
+    },
+    {
+      "mode": "semantic",
+      "query": "What should I bring for a hike?",
+      "relevant": [
+        "Weekend Trail Guide.md"
+      ],
+      "rank": 1,
+      "cold_process_ms": 1528.5
+    },
+    {
+      "mode": "semantic",
+      "query": "Where should I leave my car before walking up the ridge?",
+      "relevant": [
+        "Weekend Trail Guide.md"
+      ],
+      "rank": 1,
+      "cold_process_ms": 1419.3
+    }
+  ]
+}

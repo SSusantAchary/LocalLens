@@ -3,7 +3,7 @@ import SQLite3
 
 final class Database {
     enum Value {
-        case text(String), integer(Int64), blob(Data), null
+        case text(String), integer(Int64), real(Double), blob(Data), null
     }
 
     private var connection: OpaquePointer?
@@ -35,7 +35,9 @@ final class Database {
                             id INTEGER PRIMARY KEY,
                             source TEXT NOT NULL REFERENCES sources(path) ON DELETE CASCADE,
                             path TEXT NOT NULL UNIQUE,
-                            fingerprint TEXT NOT NULL
+                            fingerprint TEXT NOT NULL,
+                            extension TEXT NOT NULL,
+                            modified REAL NOT NULL
                         );
                         CREATE INDEX files_source ON files(source);
                         CREATE TABLE chunks (
@@ -57,9 +59,23 @@ final class Database {
                             PRIMARY KEY (chunk, space)
                         );
                         CREATE INDEX vectors_space ON vectors(space);
-                        PRAGMA user_version=1;
+                        PRAGMA user_version=2;
                         """)
-                case 1: break
+                case 1:
+                    try execute("""
+                        ALTER TABLE files ADD COLUMN extension TEXT NOT NULL DEFAULT '';
+                        ALTER TABLE files ADD COLUMN modified REAL NOT NULL DEFAULT 0;
+                        UPDATE files SET modified=CAST(substr(fingerprint, instr(fingerprint, ':') + 1) AS REAL);
+                        """)
+                    let existing = try rows("SELECT id, path FROM files") {
+                        (sqlite3_column_int64($0, 0), Self.string($0, 1))
+                    }
+                    for (id, path) in existing {
+                        let suffix = URL(filePath: path).pathExtension.lowercased()
+                        try run("UPDATE files SET extension=? WHERE id=?", [.text(suffix), .integer(id)])
+                    }
+                    try execute("PRAGMA user_version=2;")
+                case 2: break
                 default: throw SearchFailure("This index was created by a newer version of LocalLens.")
                 }
             }
@@ -111,6 +127,8 @@ final class Database {
                 status = string.withCString { sqlite3_bind_text(statement, index, $0, Int32(string.utf8.count), Self.transient) }
             case .integer(let integer):
                 status = sqlite3_bind_int64(statement, index, integer)
+            case .real(let number):
+                status = sqlite3_bind_double(statement, index, number)
             case .blob(let data):
                 status = data.withUnsafeBytes {
                     sqlite3_bind_blob(statement, index, $0.baseAddress, Int32($0.count), Self.transient)

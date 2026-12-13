@@ -94,6 +94,10 @@ public final class WorkerClient: TextEmbedding, @unchecked Sendable {
         try await request(Request(operation: "handshake", texts: nil, inputType: nil))
     }
 
+    public func unload() async throws {
+        _ = try await request(Request(operation: "unload_model", texts: nil, inputType: nil))
+    }
+
     public func embed(_ texts: [String], input: EmbeddingInput) async throws -> WorkerResult {
         try await request(Request(operation: "embed_text", texts: texts, inputType: input))
     }

@@ -20,6 +20,10 @@ export LOCALLENS_DATA="$base/data" LOCALLENS_RUNTIME="$runtime" LOCALLENS_WORKER
 "$cli" search "USB" --keyword > "$base/keyword.json"
 "$cli" search "USB-C cable" --hybrid > "$base/hybrid.json"
 LOCALLENS_RUNTIME="$base/missing" "$cli" search "USB" --hybrid > "$base/fallback.json"
+"$cli" search 'type:txt folder:corpus USB' --keyword > "$base/filter.json"
+printf '%s\n' 'Recharge the battery by connecting the USB-C power lead to a wall charger.' > "$base/corpus/Charging Note.txt"
+"$cli" index "$base/corpus" > "$base/refresh.json"
+"$cli" related "$base/corpus/Device.txt" > "$base/related.json"
 
 "$runtime/bin/python3.12" -I -B - "$base" <<'PY'
 import json
@@ -36,5 +40,9 @@ assert read("meaning")[0]["path"].endswith("/Device.txt"), read("meaning")
 assert read("keyword")[0]["path"].endswith("/Device.txt"), read("keyword")
 assert read("hybrid")[0]["match"] == "Keyword and meaning", read("hybrid")
 assert read("fallback") == read("keyword"), read("fallback")
-print("Passed: offline semantic, keyword, hybrid and worker-unavailable fallback search.")
+assert read("filter") == read("keyword"), read("filter")
+assert read("refresh")["updated"] == 1, read("refresh")
+assert read("related")[0]["path"].endswith("/Charging Note.txt"), read("related")
+assert all(not hit["path"].endswith("/Device.txt") for hit in read("related"))
+print("Passed: offline keyword, semantic, hybrid, filters, fallback, incremental update and related-file ranking.")
 PY

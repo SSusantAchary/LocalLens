@@ -3,6 +3,7 @@ import CoreText
 import Foundation
 import ImageIO
 import LocalLensKit
+import SQLite3
 import Testing
 import UniformTypeIdentifiers
 
@@ -124,4 +125,100 @@ private func createPDF(at url: URL, pages: [String]) throws {
         context.endPDFPage()
     }
     context.closePDF()
+}
+
+@Test func appliesFolderFileTypeDateAndPhraseFilters() async throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanup() }
+    let other = fixture.root.appending(path: "Research Notes")
+    try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+    let current = fixture.source.appending(path: "Budget.txt")
+    let older = fixture.source.appending(path: "Old Budget.txt")
+    let data = other.appending(path: "Budget.csv")
+    try "north ridge budget".write(to: current, atomically: true, encoding: .utf8)
+    try "ridge budget from the north".write(to: older, atomically: true, encoding: .utf8)
+    try "north ridge budget".write(to: data, atomically: true, encoding: .utf8)
+    let oldDate = Date(timeIntervalSince1970: 1_700_000_000)
+    try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: older.path)
+    let source = try await fixture.store.addSource(fixture.source)
+    let alternate = try await fixture.store.addSource(other)
+    _ = try await fixture.store.index(source, semantic: false)
+    _ = try await fixture.store.index(alternate, semantic: false)
+
+    #expect(try await fixture.store.keyword("budget").count == 3)
+    #expect(try await fixture.store.keyword("budget", scope: SearchScope(type: .data)).map(\.name) == ["Budget.csv"])
+    #expect(try await fixture.store.keyword("folder:\"Research Notes\" budget").map(\.name) == ["Budget.csv"])
+    #expect(try await fixture.store.keyword("type:csv").map(\.name) == ["Budget.csv"])
+    let phrase = try await fixture.store.keyword("\"north ridge\"", scope: SearchScope(source: source.path))
+    #expect(phrase.map(\.name) == ["Budget.txt"])
+    #expect(try await fixture.store.keyword("before:2024-01-01 budget").map(\.name) == ["Old Budget.txt"])
+    await #expect(throws: SearchFailure.self) { _ = try await fixture.store.keyword("after:2026-02-31 budget") }
+}
+
+@Test func packagedSamplesCoverKeywordPDFAndScreenshotWorkflows() async throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanup() }
+    let project = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let contents = try FileManager.default.contentsOfDirectory(at: project.appending(path: "Resources/Demo"),
+                                                                 includingPropertiesForKeys: nil)
+    for file in contents {
+        try FileManager.default.copyItem(at: file, to: fixture.source.appending(path: file.lastPathComponent))
+    }
+    let source = try await fixture.store.addSource(fixture.source)
+    let report = try await fixture.store.index(source, semantic: false)
+    #expect(report.unavailable == 0)
+    #expect(report.files == contents.count)
+    let result = try #require(await fixture.store.keyword("type:pdf thermocouple").first)
+    #expect(result.name == "Workshop Handbook.pdf")
+    #expect(result.page == 2)
+    #expect(try await fixture.store.keyword("type:image warning").map(\.name) == ["Capture.png"])
+}
+
+@Test func indexesOCRFromImageOnlyPDFPages() async throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanup() }
+    let project = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let source = try #require(CGImageSourceCreateWithURL(project.appending(path: "Resources/Demo/Capture.png") as CFURL, nil))
+    let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+    let pdf = fixture.source.appending(path: "Scanned maintenance.pdf")
+    var box = CGRect(x: 0, y: 0, width: 700, height: 410)
+    let writer = try #require(CGContext(pdf as CFURL, mediaBox: &box, nil))
+    writer.beginPDFPage(nil)
+    writer.draw(image, in: box)
+    writer.endPDFPage()
+    writer.closePDF()
+
+    let indexed = try await fixture.store.addSource(fixture.source)
+    let report = try await fixture.store.index(indexed, semantic: false)
+    #expect(report.unavailable == 0)
+    let result = try #require(await fixture.store.keyword("temperature warning").first)
+    #expect(result.name == "Scanned maintenance.pdf")
+    #expect(result.page == 1)
+}
+
+@Test func upgradesThePreviousIndexInPlace() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let db = root.appending(path: "index.sqlite")
+    var handle: OpaquePointer?
+    try #require(sqlite3_open(db.path, &handle) == SQLITE_OK)
+    defer { sqlite3_close(handle) }
+    let schema = """
+        CREATE TABLE sources(path TEXT PRIMARY KEY, bookmark BLOB);
+        CREATE TABLE files(id INTEGER PRIMARY KEY, source TEXT NOT NULL, path TEXT NOT NULL, fingerprint TEXT NOT NULL);
+        CREATE TABLE chunks(id INTEGER PRIMARY KEY, file INTEGER NOT NULL, page INTEGER, text TEXT NOT NULL);
+        CREATE VIRTUAL TABLE keyword USING fts5(name, text);
+        INSERT INTO sources VALUES('/example/Docs', NULL);
+        INSERT INTO files VALUES(1, '/example/Docs', '/example/Docs/Manual.PDF', '200:0');
+        INSERT INTO chunks VALUES(1, 1, 4, 'Copper thermocouple calibration');
+        INSERT INTO keyword(rowid, name, text) VALUES(1, '', 'Copper thermocouple calibration');
+        PRAGMA user_version=1;
+        """
+    try #require(sqlite3_exec(handle, schema, nil, nil, nil) == SQLITE_OK)
+    let store = try LocalSearch(database: db)
+    #expect(try await store.fileCount() == 1)
+    let hit = try #require(await store.keyword("type:pdf before:2002-01-01 thermocouple").first)
+    #expect(hit.name == "Manual.PDF")
+    #expect(hit.page == 4)
 }

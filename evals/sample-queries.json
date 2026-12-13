@@ -1,0 +1,10 @@
+[
+  {"mode": "keyword", "query": "INV-2026-00125", "relevant": ["Expense register.csv"]},
+  {"mode": "keyword", "query": "type:pdf thermocouple", "relevant": ["Workshop Handbook.pdf"], "page": 2},
+  {"mode": "keyword", "query": "type:image \"GPU temperature warning\"", "relevant": ["Capture.png"]},
+  {"mode": "keyword", "query": "Willow Pass", "relevant": ["Weekend Trail Guide.md"]},
+  {"mode": "hybrid", "query": "type:pdf record the median", "relevant": ["Workshop Handbook.pdf"], "page": 2},
+  {"mode": "semantic", "query": "How can I charge my device?", "relevant": ["Device Care.txt"]},
+  {"mode": "semantic", "query": "What should I bring for a hike?", "relevant": ["Weekend Trail Guide.md"]},
+  {"mode": "semantic", "query": "Where should I leave my car before walking up the ridge?", "relevant": ["Weekend Trail Guide.md"]}
+]

@@ -17,6 +17,7 @@ install -m 644 "$project/Worker/mlx_one_worker/main.py" "$runtime_assets/worker/
 install -m 644 "$project/Worker/arm64-requirements.lock" "$app/Contents/Resources/arm64-requirements.lock"
 install -m 644 "$project/docs/THIRD_PARTY_LICENSES.md" "$app/Contents/Resources/THIRD_PARTY_LICENSES.md"
 ditto "$runtime" "$runtime_assets/python"
+ditto "$project/Resources/Demo" "$resources/Demo"
 app_bytes="$(du -sk "$runtime_assets/python" | awk '{printf "%.0f", $1 * 1024}')"
 cat > "$app/Contents/Resources/RuntimeManifest.json" <<JSON
 {
