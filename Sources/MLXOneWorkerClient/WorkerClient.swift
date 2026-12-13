@@ -77,13 +77,23 @@ public final class WorkerClient: TextEmbedding, @unchecked Sendable {
     private let configuration: WorkerConfiguration
     // All accesses to process state occur on this queue.
     private let queue = DispatchQueue(label: "locallens.inference")
+    private var useGPU: Bool
     private var process: Process?
     private var input: FileHandle?
     private var output: FileHandle?
     private var buffer = Data()
 
-    public init(configuration: WorkerConfiguration) {
+    public init(configuration: WorkerConfiguration, useGPU: Bool = true) {
         self.configuration = configuration
+        self.useGPU = useGPU
+    }
+
+    public func setGPUEnabled(_ enabled: Bool) {
+        queue.async {
+            guard self.useGPU != enabled else { return }
+            self.useGPU = enabled
+            self.stop()
+        }
     }
 
     deinit {
@@ -149,7 +159,7 @@ public final class WorkerClient: TextEmbedding, @unchecked Sendable {
         let process = Process()
         process.executableURL = configuration.python
         process.arguments = ["-I", "-B", "-u", configuration.script.path, "--model", configuration.model.path,
-                             "--manifest", configuration.manifest.path]
+                             "--manifest", configuration.manifest.path, "--device", useGPU ? "gpu" : "cpu"]
         process.standardInput = request
         process.standardOutput = response
         process.standardError = FileHandle.nullDevice

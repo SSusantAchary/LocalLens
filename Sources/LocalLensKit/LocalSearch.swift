@@ -41,6 +41,29 @@ public struct IndexProgress: Sendable {
     public let embedding: Bool
 }
 
+public struct LibraryCounts: Sendable {
+    public let total: Int
+    public let documents: Int
+    public let pdf: Int
+    public let images: Int
+    public let audio: Int
+    public let video: Int
+    public let code: Int
+    public let data: Int
+
+    public init(total: Int = 0, documents: Int = 0, pdf: Int = 0, images: Int = 0,
+                audio: Int = 0, video: Int = 0, code: Int = 0, data: Int = 0) {
+        self.total = total
+        self.documents = documents
+        self.pdf = pdf
+        self.images = images
+        self.audio = audio
+        self.video = video
+        self.code = code
+        self.data = data
+    }
+}
+
 public enum LocalLensPaths {
     public static let revision = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
     public static var support: URL {
@@ -101,6 +124,99 @@ public actor LocalSearch {
         try database.rows("SELECT count(*) FROM files") { Int(sqlite3_column_int64($0, 0)) }.first ?? 0
     }
 
+    public func counts() throws -> LibraryCounts {
+        let rows = try database.rows("SELECT extension, count(*) FROM files GROUP BY extension") {
+            (Database.string($0, 0), Int(sqlite3_column_int64($0, 1)))
+        }
+        var total = 0, documents = 0, pdf = 0, images = 0, audio = 0, video = 0, code = 0, data = 0
+        for (ext, count) in rows {
+            total += count
+            if ext == "pdf" { pdf += count }
+            if ["txt", "md", "markdown", "pdf", "rtf", "doc", "docx"].contains(ext) { documents += count }
+            if Documents.imageExtensions.contains(ext) { images += count }
+            if Documents.audioExtensions.contains(ext) { audio += count }
+            if Documents.videoExtensions.contains(ext) { video += count }
+            if Documents.codeExtensions.contains(ext) { code += count }
+            if ["csv", "tsv", "json", "yaml", "yml"].contains(ext) { data += count }
+        }
+        return LibraryCounts(total: total, documents: documents, pdf: pdf, images: images,
+                             audio: audio, video: video, code: code, data: data)
+    }
+
+    public func recentCount(days: Int = 7) throws -> Int {
+        let since = Calendar.current.date(byAdding: .day, value: -days, to: .now) ?? .distantPast
+        return try database.rows("SELECT count(*) FROM files WHERE modified >= ?",
+                                 [.real(since.timeIntervalSinceReferenceDate)]) {
+            Int(sqlite3_column_int64($0, 0))
+        }.first ?? 0
+    }
+
+    public func transcript(for hit: SearchHit) throws -> [MediaCue] {
+        try withSelectedSource(for: hit) { root in
+            let descriptor = try Documents.openFile(hit.url, root: root)
+            Darwin.close(descriptor)
+            return Documents.mediaCues(for: hit.url, root: root)
+        }
+    }
+
+    public func answer(_ question: String, in hit: SearchHit, useSemanticRanking: Bool = false) async throws -> [DocumentPassage] {
+        _ = try verifiedURL(for: hit)
+        guard hit.url.pathExtension.lowercased() == "pdf" else { return [] }
+        let question = String(question.prefix(500))
+        let terms = DocumentInsights.terms(question)
+        guard !terms.isEmpty else { return [] }
+        let entries = try database.rows("""
+            SELECT chunks.page, chunks.text, vectors.data
+            FROM files JOIN chunks ON chunks.file = files.id
+            LEFT JOIN vectors ON vectors.chunk = chunks.id AND vectors.space = ?
+            WHERE files.path = ? AND files.source = ? AND chunks.page IS NOT NULL
+            ORDER BY chunks.page, chunks.id LIMIT 1200
+            """, [.text(Self.space), .text(hit.path), .text(hit.source)]) {
+                (Int(sqlite3_column_int($0, 0)), Database.string($0, 1), Database.data($0, 2))
+            }
+        let queryVector: [Float]?
+        if useSemanticRanking, let worker, entries.contains(where: { $0.2 != nil }),
+           let reply = try? await worker.embed([question], input: .query) {
+            queryVector = try? Self.vectors(from: reply, count: 1).first
+        } else {
+            queryVector = nil
+        }
+        try Task.checkCancellation()
+
+        var ranked: [(passage: DocumentPassage, score: Double)] = []
+        for (page, text, vector) in entries {
+            try Task.checkCancellation()
+            var semanticScore: Double = 0
+            if let queryVector, let vector, vector.count == Self.vectorWidth * MemoryLayout<Float>.stride {
+                semanticScore = vector.withUnsafeBytes { bytes in
+                    let score = queryVector.indices.reduce(Float(0)) { result, index in
+                        result + queryVector[index] * bytes.loadUnaligned(fromByteOffset: index * MemoryLayout<Float>.stride,
+                                                                         as: Float.self)
+                    }
+                    return score.isFinite ? max(0, Double(score)) : 0
+                }
+            }
+            for excerpt in DocumentInsights.excerpts(from: text) {
+                let words = DocumentInsights.terms(excerpt)
+                let overlap = words.intersection(terms).count
+                guard overlap > 0 else { continue }
+                let coverage = Double(overlap) / Double(terms.count)
+                guard coverage >= 0.25 || overlap >= 2 else { continue }
+                ranked.append((DocumentPassage(page: page, text: excerpt), coverage + semanticScore * 0.35))
+            }
+        }
+        // Check access again after yielding to the inference worker.
+        _ = try verifiedURL(for: hit)
+        let ordered = ranked.sorted {
+            $0.score == $1.score ? $0.passage.page < $1.passage.page : $0.score > $1.score
+        }
+        guard let best = ordered.first else { return [] }
+        var seen: Set<String> = []
+        return Array(ordered.filter { entry in
+            entry.score >= best.score * 0.7 && seen.insert(entry.passage.text).inserted
+        }.prefix(3).map(\.passage))
+    }
+
     public func storageBytes() throws -> Int64 {
         let size = try databaseURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         let wal = URL(filePath: databaseURL.path + "-wal")
@@ -151,7 +267,7 @@ public actor LocalSearch {
         return false
     }
 
-    public func index(_ source: Source, semantic: Bool = true,
+    public func index(_ source: Source, semantic: Bool = true, parallelFiles: Int = 1,
                       progress: (@Sendable (IndexProgress) -> Void)? = nil) async throws -> IndexReport {
         let lock = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard lock >= 0 else { throw SearchFailure("The index lock cannot be opened.") }
@@ -179,27 +295,34 @@ public actor LocalSearch {
                 try database.run("DELETE FROM files WHERE path=? AND source=?", [.text(path), .text(source.path)])
             }
         }
-        for (index, candidate) in pending.enumerated() {
+        let parallelism = min(max(1, parallelFiles), 6, ProcessInfo.processInfo.activeProcessorCount)
+        var processed = 0
+        for offset in stride(from: 0, to: pending.count, by: parallelism) {
             try Task.checkCancellation()
-            defer {
-                let done = index + 1
-                if done == 1 || done == pending.count || done.isMultiple(of: 12) {
-                    progress?(IndexProgress(processed: done, total: pending.count, embedding: false))
+            let batch = pending[offset..<min(offset + parallelism, pending.count)]
+            let extracted = await withTaskGroup(of: (DocumentCandidate, [DocumentChunk]?).self) { group in
+                for candidate in batch {
+                    group.addTask(priority: .utility) {
+                        (candidate, try? Documents.read(candidate, root: root))
+                    }
+                }
+                var results: [(DocumentCandidate, [DocumentChunk]?)] = []
+                for await result in group { results.append(result) }
+                return results.sorted { $0.0.url.path < $1.0.url.path }
+            }
+            try Task.checkCancellation()
+            for (candidate, chunks) in extracted {
+                if let chunks {
+                    try replace(candidate, source: source, chunks: chunks)
+                    updated += 1
+                } else {
+                    unavailable += 1
+                }
+                processed += 1
+                if processed == 1 || processed == pending.count || processed.isMultiple(of: 12) {
+                    progress?(IndexProgress(processed: processed, total: pending.count, embedding: false))
                 }
             }
-            let chunks: [DocumentChunk]
-            do {
-                let extraction = Task.detached(priority: .utility) { try Documents.read(candidate, root: root) }
-                chunks = try await withTaskCancellationHandler { try await extraction.value } onCancel: { extraction.cancel() }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                unavailable += 1
-                continue
-            }
-            try Task.checkCancellation()
-            try replace(candidate, source: source, chunks: chunks)
-            updated += 1
         }
         if semantic {
             progress?(IndexProgress(processed: pending.count, total: pending.count, embedding: true))
@@ -267,12 +390,32 @@ public actor LocalSearch {
     }
 
     public func verifiedURL(for hit: SearchHit) throws -> URL {
+        try withSelectedSource(for: hit) { root in
+            let file = try Documents.openFile(hit.url, root: root)
+            Darwin.close(file)
+            return hit.url
+        }
+    }
+
+    public func previewData(for hit: SearchHit) async throws -> Data {
+        let source = Source(path: hit.source)
+        let root = try openedSource(source)
+        let read = Task.detached(priority: .utility) {
+            let accessed = root.startAccessingSecurityScopedResource()
+            defer { if accessed { root.stopAccessingSecurityScopedResource() } }
+            return try Documents.readData(hit.url, root: root)
+        }
+        let data = try await withTaskCancellationHandler { try await read.value } onCancel: { read.cancel() }
+        try Task.checkCancellation()
+        _ = try openedSource(source)
+        return data
+    }
+
+    private func withSelectedSource<T>(for hit: SearchHit, operation: (URL) throws -> T) throws -> T {
         let root = try openedSource(Source(path: hit.source))
         let accessed = root.startAccessingSecurityScopedResource()
         defer { if accessed { root.stopAccessingSecurityScopedResource() } }
-        let file = try Documents.openFile(hit.url, root: root)
-        Darwin.close(file)
-        return hit.url
+        return try operation(root)
     }
 
     private func openedSource(_ source: Source) throws -> URL {

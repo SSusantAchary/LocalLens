@@ -1,0 +1,23 @@
+1
+00:00:00,000 --> 00:00:05,500
+Attention is the mechanism that selects a small portion of information from the environment for deeper processing.
+
+2
+00:00:05,500 --> 00:00:09,500
+It helps us prioritize what is relevant and filter out the rest.
+
+3
+00:00:09,500 --> 00:00:14,000
+There are different kinds of attention, including sustained, selective, and divided attention.
+
+4
+00:00:14,000 --> 00:00:18,500
+Sustained attention lets us focus on one task for a long period.
+
+5
+00:00:18,500 --> 00:00:22,000
+Selective attention filters competing signals.
+
+6
+00:00:22,000 --> 00:00:26,400
+Divided attention splits focus across tasks, and it is limited.

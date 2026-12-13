@@ -11,6 +11,7 @@ mkdir -p "$app/Contents/MacOS" "$runtime_assets/worker/mlx_one_worker"
 install -m 755 "$binary" "$app/Contents/MacOS/LocalLens"
 install -m 644 "$project/packaging/Info.plist" "$app/Contents/Info.plist"
 install -m 644 "$project/Resources/LocalLens.icns" "$app/Contents/Resources/LocalLens.icns"
+install -m 644 "$project/Resources/HeroMountain.png" "$app/Contents/Resources/HeroMountain.png"
 install -m 644 "$project/LICENSE" "$project/NOTICE" "$app/Contents/Resources/"
 install -m 644 "$project/Worker/ModelManifest.json" "$runtime_assets/worker/ModelManifest.json"
 install -m 644 "$project/Worker/mlx_one_worker/main.py" "$runtime_assets/worker/mlx_one_worker/main.py"
@@ -36,11 +37,16 @@ cat > "$app/Contents/Resources/RuntimeManifest.json" <<JSON
     "licenses": "THIRD_PARTY_LICENSES.md"
 }
 JSON
-# Development signature. A public release requires Developer ID and notarization.
+# Local builds use an ad hoc signature. A configured Developer ID enables hardened-runtime signing.
+identity="${LOCALLENS_SIGN_IDENTITY:--}"
+sign_options=(--force --sign "$identity")
+if [[ "$identity" != "-" ]]; then
+    sign_options+=(--options runtime --timestamp)
+fi
 while IFS= read -r -d '' candidate; do
     if [[ "$(file -b "$candidate")" == *Mach-O* ]]; then
-        codesign --force --sign - "$candidate"
+        codesign "${sign_options[@]}" "$candidate"
     fi
 done < <(find "$runtime_assets/python" -type f \( -name '*.so' -o -name '*.dylib' -o -perm -111 \) -print0)
-codesign --force --sign - "$app"
+codesign "${sign_options[@]}" "$app"
 codesign --verify --deep --strict "$app"

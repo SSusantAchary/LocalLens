@@ -3,3 +3,8 @@
 build/
 __pycache__/
 .DS_Store
+designs/
+docs/design/references/
+*.dmg
+.venv/
+*.log

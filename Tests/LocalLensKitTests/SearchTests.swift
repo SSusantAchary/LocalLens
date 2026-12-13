@@ -3,6 +3,7 @@ import CoreText
 import Foundation
 import ImageIO
 import LocalLensKit
+import PDFKit
 import SQLite3
 import Testing
 import UniformTypeIdentifiers
@@ -161,21 +162,41 @@ private func createPDF(at url: URL, pages: [String]) throws {
     let project = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let contents = try FileManager.default.contentsOfDirectory(at: project.appending(path: "Resources/Demo"),
                                                                  includingPropertiesForKeys: nil)
+    let documents = contents.filter { !["srt", "vtt"].contains($0.pathExtension.lowercased()) }
     for file in contents {
         try FileManager.default.copyItem(at: file, to: fixture.source.appending(path: file.lastPathComponent))
     }
     let source = try await fixture.store.addSource(fixture.source)
     let report = try await fixture.store.index(source, semantic: false)
     #expect(report.unavailable == 0)
-    #expect(report.files == contents.count)
+    #expect(report.files == documents.count)
     let result = try #require(await fixture.store.keyword("type:pdf thermocouple").first)
     #expect(result.name == "Workshop Handbook.pdf")
     #expect(result.page == 2)
     #expect(try await fixture.store.keyword("type:image warning").map(\.name) == ["Capture.png"])
 }
 
-@Test func indexesOCRFromImageOnlyPDFPages() async throws {
+@Test func indexesMediaTranscriptCues() async throws {
     let fixture = try Fixture()
+    defer { fixture.cleanup() }
+    let project = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let media = project.appending(path: "Resources/Demo/Attention-Lecture.m4a")
+    let captions = project.appending(path: "Resources/Demo/Attention-Lecture.srt")
+    try FileManager.default.copyItem(at: media, to: fixture.source.appending(path: media.lastPathComponent))
+    try FileManager.default.copyItem(at: captions, to: fixture.source.appending(path: captions.lastPathComponent))
+    let source = try await fixture.store.addSource(fixture.source)
+    let report = try await fixture.store.index(source, semantic: false)
+    #expect(report.files == 1)
+    let hit = try #require(await fixture.store.keyword("mechanism").first)
+    #expect(hit.name == "Attention-Lecture.m4a")
+    #expect(hit.page == 1)
+    let cues = try await fixture.store.transcript(for: hit)
+    #expect(cues.count == 6)
+    #expect(cues.first?.start == 0)
+    #expect(cues.last?.end == 26.4)
+}
+
+@Test func indexesOCRFromImageOnlyPDFPages() async throws {    let fixture = try Fixture()
     defer { fixture.cleanup() }
     let project = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let source = try #require(CGImageSourceCreateWithURL(project.appending(path: "Resources/Demo/Capture.png") as CFURL, nil))
@@ -221,4 +242,119 @@ private func createPDF(at url: URL, pages: [String]) throws {
     let hit = try #require(await store.keyword("type:pdf before:2002-01-01 thermocouple").first)
     #expect(hit.name == "Manual.PDF")
     #expect(hit.page == 4)
+}
+
+@Test func refreshesLargeMediaWhenItsCaptionsChange() async throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanup() }
+    let video = fixture.source.appending(path: "Extended.mov")
+    FileManager.default.createFile(atPath: video.path, contents: Data([0]))
+    let file = try FileHandle(forWritingTo: video)
+    try file.truncate(atOffset: 16 * 1024 * 1024)
+    try file.close()
+    let captions = fixture.source.appending(path: "Extended.vtt")
+    let source = try await fixture.store.addSource(fixture.source)
+    let initial = try await fixture.store.index(source, semantic: false)
+    #expect(initial.files == 1)
+    #expect(initial.updated == 1)
+    let hits = try await fixture.store.keyword("type:video")
+    #expect(hits.map(\.name) == ["Extended.mov"])
+
+    try "WEBVTT\n\n00:01.250 --> 00:03.500 align:start\nUnique transcript wording.\n"
+        .write(to: captions, atomically: true, encoding: .utf8)
+    #expect(try await fixture.store.index(source, semantic: false).updated == 1)
+    let first = try #require(await fixture.store.keyword("type:video wording").first)
+    let cue = try #require(await fixture.store.transcript(for: first).first)
+    #expect(cue.start == 1.25)
+    #expect(cue.end == 3.5)
+
+    try "WEBVTT\n\n00:01.250 --> 00:03.500\nRevised caption content.\n"
+        .write(to: captions, atomically: true, encoding: .utf8)
+    #expect(try await fixture.store.index(source, semantic: false).updated == 1)
+    #expect(try await fixture.store.keyword("wording").isEmpty)
+    #expect(try await fixture.store.keyword("revised").first?.name == "Extended.mov")
+
+    try FileManager.default.removeItem(at: captions)
+    #expect(try await fixture.store.index(source, semantic: false).updated == 1)
+    #expect(try await fixture.store.keyword("revised").isEmpty)
+    #expect(try await fixture.store.transcript(for: first).isEmpty)
+}
+
+@Test func requiresSelectedFolderAccessForCaptionsAndPreviewData() async throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanup() }
+    let video = fixture.source.appending(path: "Recording.m4a")
+    try Data([0]).write(to: video)
+    let note = fixture.source.appending(path: "Owned.txt")
+    try "verified local preview".write(to: note, atomically: true, encoding: .utf8)
+    let outside = fixture.root.appending(path: "outside.srt")
+    try "1\n00:00:01,000 --> 00:00:03,000\nExternal transcript example.\n"
+        .write(to: outside, atomically: true, encoding: .utf8)
+    try FileManager.default.createSymbolicLink(at: fixture.source.appending(path: "Recording.srt"), withDestinationURL: outside)
+    let source = try await fixture.store.addSource(fixture.source)
+    _ = try await fixture.store.index(source, semantic: false)
+
+    let media = try #require(await fixture.store.keyword("type:audio").first)
+    #expect(try await fixture.store.transcript(for: media).isEmpty)
+    #expect(try await fixture.store.keyword("external").isEmpty)
+    let hit = try #require(await fixture.store.keyword("verified").first)
+    #expect(try await fixture.store.previewData(for: hit) == Data("verified local preview".utf8))
+    try FileManager.default.removeItem(at: note)
+    try FileManager.default.createSymbolicLink(at: note, withDestinationURL: outside)
+    await #expect(throws: SearchFailure.self) { _ = try await fixture.store.previewData(for: hit) }
+    try await fixture.store.removeSource(source)
+    await #expect(throws: SearchFailure.self) { _ = try await fixture.store.transcript(for: media) }
+}
+
+@Test func answersFromTheSelectedPDFWithActualPageCitations() async throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanup() }
+    let handbook = fixture.source.appending(path: "Manual.pdf")
+    try createPDF(at: handbook, pages: [
+        "Start with a disconnected power supply before any inspection.",
+        "Use a calibrated thermocouple to check the terminal temperature."
+    ])
+    try createPDF(at: fixture.source.appending(path: "Other.pdf"),
+                  pages: ["A calibrated infrared camera also measures temperature."])
+    let source = try await fixture.store.addSource(fixture.source)
+    _ = try await fixture.store.index(source, semantic: false)
+    let hit = try #require(await fixture.store.keyword("thermocouple").first)
+    let answer = try #require(await fixture.store.answer("How should I check the terminal temperature?", in: hit).first)
+    #expect(answer.page == 2)
+    #expect(answer.text.contains("thermocouple"))
+    #expect(!answer.text.contains("infrared"))
+    #expect(try await fixture.store.answer("Where is the nearest train station?", in: hit).isEmpty)
+}
+
+@Test func extractsAlignedPDFTableRowsAndRejectsAProsePage() throws {
+    let fixture = try Fixture()
+    defer { fixture.cleanup() }
+    let url = fixture.source.appending(path: "Table.pdf")
+    var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+    let context = try #require(CGContext(url as CFURL, mediaBox: &box, nil))
+    let font = CTFontCreateWithName("Helvetica" as CFString, 14, nil)
+    let rows = [["Segment", "Revenue", "Growth"], ["Enterprise", "$213.0M", "15.2%"],
+                ["Consumer", "$77.8M", "10.0%"]]
+    context.beginPDFPage(nil)
+    for (index, row) in rows.enumerated() {
+        for (column, text) in row.enumerated() {
+            context.textPosition = CGPoint(x: 45 + column * 155, y: 730 - index * 28)
+            CTLineDraw(CTLineCreateWithAttributedString(NSAttributedString(string: text,
+                       attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font])), context)
+        }
+    }
+    context.endPDFPage()
+    context.closePDF()
+
+    let document = try #require(PDFDocument(url: url))
+    let page = try #require(document.page(at: 0))
+    let table = try #require(DocumentInsights.tables(on: page).first)
+    #expect(table.rows == rows)
+    #expect(table.tabSeparated.contains("Enterprise\t$213.0M\t15.2%"))
+
+    let prose = fixture.source.appending(path: "Prose.pdf")
+    try createPDF(at: prose, pages: ["This is a prose paragraph with no columns."])
+    let proseDocument = try #require(PDFDocument(url: prose))
+    let prosePage = try #require(proseDocument.page(at: 0))
+    #expect(DocumentInsights.tables(on: prosePage).isEmpty)
 }

@@ -5,6 +5,9 @@ public enum SearchFileType: String, CaseIterable, Identifiable, Sendable {
     case documents = "Documents"
     case pdf = "PDFs"
     case image = "Images"
+    case audio = "Audio"
+    case video = "Video"
+    case media = "Media"
     case code = "Source Code"
     case data = "Data"
 
@@ -16,6 +19,9 @@ public enum SearchFileType: String, CaseIterable, Identifiable, Sendable {
         case .documents: ["txt", "md", "markdown", "pdf", "rtf"]
         case .pdf: ["pdf"]
         case .image: Documents.imageExtensions
+        case .audio: Documents.audioExtensions
+        case .video: Documents.videoExtensions
+        case .media: Documents.mediaExtensions
         case .code: Documents.codeExtensions
         case .data: ["csv", "tsv", "json", "yaml", "yml"]
         }

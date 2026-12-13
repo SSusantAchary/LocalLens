@@ -15,12 +15,30 @@ struct DocumentCandidate: Sendable {
     let modified: Date
 }
 
+public struct MediaCue: Identifiable, Sendable, Hashable {
+    public let id: Int
+    public let start: Double
+    public let end: Double
+    public let text: String
+
+    public init(id: Int, start: Double, end: Double, text: String) {
+        self.id = id
+        self.start = start
+        self.end = end
+        self.text = text
+    }
+}
+
 enum Documents {
     static let maximumBytes = 12 * 1024 * 1024
+    private static let maximumCaptionBytes = 4 * 1024 * 1024
     static let imageExtensions = Set(["png", "jpg", "jpeg", "heic", "heif", "tif", "tiff", "webp"])
+    static let audioExtensions = Set(["mp3", "m4a", "wav", "aac", "flac", "aiff", "aif"])
+    static let videoExtensions = Set(["mp4", "mov", "m4v", "avi", "mkv"])
+    static let mediaExtensions = audioExtensions.union(videoExtensions)
     static let codeExtensions: Set<String> = ["swift", "py", "js", "ts", "go", "rs", "c", "cpp", "h", "java", "kt", "rb", "sh", "sql"]
     static let supported = Set(["txt", "md", "markdown", "pdf", "rtf", "csv", "tsv", "json", "yaml", "yml"])
-        .union(imageExtensions).union(codeExtensions)
+        .union(imageExtensions).union(codeExtensions).union(mediaExtensions)
     static let excluded = Set(["node_modules", "Library", "vendor", "DerivedData", "__pycache__", "build"])
 
     static func canonicalDirectory(_ url: URL) throws -> URL {
@@ -53,10 +71,17 @@ enum Documents {
                 continue
             }
             let name = url.lastPathComponent.lowercased()
-            guard values.isRegularFile == true, let size = values.fileSize, size <= maximumBytes,
-                  let modified = values.contentModificationDate, supported.contains(url.pathExtension.lowercased()),
+            let suffix = url.pathExtension.lowercased()
+            let isMedia = mediaExtensions.contains(suffix)
+            guard values.isRegularFile == true, let size = values.fileSize, isMedia || size <= maximumBytes,
+                  let modified = values.contentModificationDate, supported.contains(suffix),
                   !name.hasPrefix("credentials."), !name.hasPrefix("secrets.") else { continue }
-            let readerVersion = url.pathExtension.lowercased() == "pdf" ? ":pdf-ocr-1" : ""
+            let readerVersion: String
+            if isMedia {
+                readerVersion = ":media-2:" + captionPaths(for: url).map { captionSignature($0, root: root) }.joined(separator: "|")
+            } else {
+                readerVersion = suffix == "pdf" ? ":pdf-ocr-1" : ""
+            }
             files.append(DocumentCandidate(url: url, fingerprint: "\(size):\(modified.timeIntervalSinceReferenceDate)\(readerVersion)",
                                            modified: modified))
         }
@@ -65,27 +90,15 @@ enum Documents {
     }
 
     static func read(_ candidate: DocumentCandidate, root: URL) throws -> [DocumentChunk] {
-        let source = try openFile(candidate.url, root: root)
-        let file = FileHandle(fileDescriptor: source, closeOnDealloc: true)
-        defer { try? file.close() }
-        var before = stat()
-        guard fstat(source, &before) == 0, before.st_size <= maximumBytes else {
-            throw SearchFailure("The file changed while it was being indexed.")
-        }
-        var data = Data()
-        while data.count <= maximumBytes {
-            let length = min(64 * 1024, maximumBytes + 1 - data.count)
-            guard let block = try file.read(upToCount: length), !block.isEmpty else { break }
-            data.append(block)
-        }
-        var after = stat()
-        guard data.count <= maximumBytes, fstat(source, &after) == 0, before.st_size == after.st_size,
-              before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
-              before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec else {
-            throw SearchFailure("The file changed while it was being indexed.")
-        }
-
         let fileExtension = candidate.url.pathExtension.lowercased()
+        if mediaExtensions.contains(fileExtension) {
+            let descriptor = try openFile(candidate.url, root: root)
+            close(descriptor)
+            return mediaCues(for: candidate.url, root: root).map {
+                DocumentChunk(page: $0.id, text: $0.text)
+            }
+        }
+        let data = try readData(candidate.url, root: root)
         if imageExtensions.contains(fileExtension) {
             return chunks(try recognizedText(in: data), page: nil)
         }
@@ -152,6 +165,81 @@ enum Documents {
     private static func decodeUTF16(_ data: Data) -> String? {
         guard data.starts(with: [0xFE, 0xFF]) || data.starts(with: [0xFF, 0xFE]) else { return nil }
         return String(data: data, encoding: .utf16)
+    }
+
+    private static func captionPaths(for url: URL) -> [URL] {
+        let base = url.deletingPathExtension()
+        return ["srt", "vtt"].map { base.appendingPathExtension($0) }
+    }
+
+    private static func captionSignature(_ url: URL, root: URL) -> String {
+        guard let descriptor = try? openFile(url, root: root) else { return "-" }
+        defer { close(descriptor) }
+        var attributes = stat()
+        guard fstat(descriptor, &attributes) == 0, attributes.st_size <= maximumCaptionBytes else { return "-" }
+        let modified = attributes.st_mtimespec
+        let changed = attributes.st_ctimespec
+        return "\(attributes.st_ino):\(attributes.st_size):\(modified.tv_sec):\(modified.tv_nsec):\(changed.tv_sec):\(changed.tv_nsec)"
+    }
+
+    static func mediaCues(for url: URL, root: URL) -> [MediaCue] {
+        for sidecar in captionPaths(for: url) {
+            guard let data = try? readData(sidecar, root: root, limit: maximumCaptionBytes),
+                  let text = String(data: data, encoding: .utf8) ?? decodeUTF16(data) else { continue }
+            let cues = parseCues(text)
+            if !cues.isEmpty { return cues }
+        }
+        return []
+    }
+
+    static func readData(_ url: URL, root: URL, limit: Int = maximumBytes) throws -> Data {
+        let descriptor = try openFile(url, root: root)
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? file.close() }
+        var before = stat()
+        guard fstat(descriptor, &before) == 0, before.st_size <= limit else {
+            throw SearchFailure("This file exceeds the local preview size limit.")
+        }
+        var data = Data()
+        while data.count <= limit {
+            try Task.checkCancellation()
+            let length = min(64 * 1024, limit + 1 - data.count)
+            guard let block = try file.read(upToCount: length), !block.isEmpty else { break }
+            data.append(block)
+        }
+        var after = stat()
+        guard data.count <= limit, fstat(descriptor, &after) == 0, before.st_size == after.st_size,
+              before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
+              before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec else {
+            throw SearchFailure("The file changed while it was being read.")
+        }
+        return data
+    }
+
+    static func parseCues(_ text: String) -> [MediaCue] {
+        var cues: [MediaCue] = []
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        for block in normalized.components(separatedBy: "\n\n") {
+            let lines = block.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            guard let timeLine = lines.first(where: { $0.contains("-->") }) else { continue }
+            let parts = timeLine.components(separatedBy: "-->")
+            guard parts.count == 2, let start = parseTime(parts[0]), let end = parseTime(parts[1]), end > start else { continue }
+            let content = lines.drop { !$0.contains("-->") }.dropFirst()
+                .joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !content.isEmpty else { continue }
+            cues.append(MediaCue(id: cues.count + 1, start: start, end: end, text: content))
+        }
+        return cues
+    }
+
+    private static func parseTime(_ raw: String) -> Double? {
+        guard let timestamp = raw.split(whereSeparator: \.isWhitespace).first else { return nil }
+        let parts = timestamp.replacingOccurrences(of: ",", with: ".").split(separator: ":", omittingEmptySubsequences: false)
+        guard (2...3).contains(parts.count), let seconds = Double(parts[parts.count - 1]),
+              let minutes = Double(parts[parts.count - 2]), let hours = (parts.count == 3 ? Double(parts[0]) : 0),
+              seconds.isFinite, (0..<60).contains(seconds), (0..<60).contains(minutes),
+              hours.isFinite, hours >= 0 else { return nil }
+        return hours * 3600 + minutes * 60 + seconds
     }
 
     private static func chunks(_ text: String, page: Int?) -> [DocumentChunk] {

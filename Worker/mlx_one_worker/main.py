@@ -22,8 +22,9 @@ class RequestError(Exception):
 
 
 class Worker:
-    def __init__(self, checkpoint, manifest):
+    def __init__(self, checkpoint, manifest, device):
         self.checkpoint = checkpoint
+        self.device = device
         self.manifest = manifest
         self.model = None
         self.mx = None
@@ -48,6 +49,7 @@ class Worker:
 
         if mlx_one.__version__ != "0.1.5" or mx.__version__ != "0.32.2":
             raise RequestError("runtime_version", "The embedded inference runtime is incompatible.")
+        mx.set_default_device(mx.gpu if self.device == "gpu" else mx.cpu)
         self.mx = mx
         self.embed = embed
         self.model = load_retrieval_model(
@@ -99,10 +101,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--device", choices=("gpu", "cpu"), default="gpu")
     args = parser.parse_args()
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
-    worker = Worker(args.model, json.loads(args.manifest.read_text(encoding="utf-8")))
+    worker = Worker(args.model, json.loads(args.manifest.read_text(encoding="utf-8")), args.device)
     wire = sys.stdout
     while line := sys.stdin.buffer.readline(MAX_LINE + 1):
         if len(line) > MAX_LINE:
