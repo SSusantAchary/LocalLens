@@ -112,12 +112,28 @@ public final class WorkerClient: TextEmbedding, @unchecked Sendable {
         try await request(Request(operation: "embed_text", texts: texts, inputType: input))
     }
 
+    private final class CancellationFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        func cancel() { lock.lock(); value = true; lock.unlock() }
+        var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return value }
+    }
+
     private func request(_ request: Request) async throws -> WorkerResult {
         try Task.checkCancellation()
-        let result = try await withCheckedThrowingContinuation { continuation in
-            queue.async {
-                continuation.resume(with: Result { try self.exchange(request) })
+        let cancelled = CancellationFlag()
+        let result = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<WorkerResult, Error>) in
+                queue.async {
+                    if cancelled.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    continuation.resume(with: Result { try self.exchange(request) })
+                }
             }
+        } onCancel: {
+            cancelled.cancel()
         }
         try Task.checkCancellation()
         return result

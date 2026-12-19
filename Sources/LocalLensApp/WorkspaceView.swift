@@ -56,15 +56,23 @@ struct WorkspaceTitleBar: View {
     var body: some View {
         HStack(spacing: 12) {
             Color.clear.frame(width: 66)
-            BrandMark(size: 30)
-            VStack(alignment: .leading, spacing: 0) {
-                Text("LocalLens")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(LensDesign.textPrimary)
-                Text("AI-Native Local Search")
-                    .font(.system(size: 10))
-                    .foregroundStyle(LensDesign.textSecondary)
+            Button {
+                state.closeWorkspace()
+            } label: {
+                HStack(spacing: 12) {
+                    BrandMark(size: 30)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text("LocalLens")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(LensDesign.textPrimary)
+                        Text("AI-Native Local Search")
+                            .font(.system(size: 10))
+                            .foregroundStyle(LensDesign.textSecondary)
+                    }
+                }
             }
+            .buttonStyle(.plain)
+            .help("Go to Home")
             HStack(spacing: 2) {
                 Button { state.closeWorkspace() } label: {
                     Image(systemName: "chevron.left").font(.system(size: 12, weight: .semibold))
@@ -81,7 +89,7 @@ struct WorkspaceTitleBar: View {
 
             Spacer()
 
-            StatusPill(text: "\(state.count.formatted()) files indexed")
+            StatusPill(text: state.indexingStatusText)
             Text("Powered by MLX-One")
                 .font(.system(size: 11))
                 .foregroundStyle(LensDesign.textSecondary)
@@ -96,6 +104,13 @@ struct WorkspaceTitleBar: View {
             Menu {
                 Button("Settings") { state.closeWorkspace() }
                 Button("Rescan Now") { state.refresh() }
+                    .disabled(!state.canRescan)
+                if state.indexing {
+                    Button("Pause Indexing") { state.pauseIndexing() }
+                }
+                if state.isPaused {
+                    Button("Resume Indexing") { state.resumeIndexing() }
+                }
                 Divider()
                 Button("Quit LocalLens") { NSApp.terminate(nil) }
             } label: {
@@ -258,19 +273,41 @@ struct WorkspaceCenter: View {
     var body: some View {
         VStack(spacing: 0) {
             VStack(spacing: 10) {
-                SearchFieldView(text: $state.query, placeholder: "Search your files", large: true)
+                SearchFieldView(text: $state.query, placeholder: "Search your files", large: true,
+                                focusTrigger: state.focusRequest)
                 if scheme == .light {
                     LightFilterChips(state: state)
                 } else {
                     FilterChips(state: state)
                 }
                 HStack(spacing: 8) {
-                    Text(resultSummary)
-                        .font(.system(size: 12))
-                        .foregroundStyle(LensDesign.textSecondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(resultSummary)
+                            .font(.system(size: 12))
+                            .foregroundStyle(LensDesign.textSecondary)
+                        if state.indexing {
+                            Text(state.indexingStatusText)
+                                .font(.system(size: 10))
+                                .foregroundStyle(LensDesign.textTertiary)
+                        }
+                        if let status = state.semanticStatus {
+                            Text(status)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.orange)
+                                .lineLimit(1)
+                        }
+                    }
                     Spacer()
-                    if state.searching {
+                    if state.keywordSearching {
                         ProgressView().controlSize(.small)
+                        Text("Searching filenames…")
+                            .font(.system(size: 11))
+                            .foregroundStyle(LensDesign.textTertiary)
+                    } else if state.searching {
+                        ProgressView().controlSize(.small)
+                        Text("Finding semantic matches…")
+                            .font(.system(size: 11))
+                            .foregroundStyle(LensDesign.textTertiary)
                     }
                 }
             }
@@ -383,14 +420,33 @@ struct WorkspaceCenter: View {
                     Button("Choose Folder") { state.chooseFolder() }
                     Button("Try Sample Files") { state.trySampleFiles() }
                 }
+            } else if state.count == 0 && state.indexing {
+                ProgressView(state.indexingStatusText)
+                Text("Search becomes available as files are indexed.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(LensDesign.textSecondary)
+            } else if state.count == 0 && state.isPaused {
+                ContentUnavailableView("Indexing paused", systemImage: "pause.circle",
+                                       description: Text("Resume indexing to make your files searchable."))
+                Button("Resume") { state.resumeIndexing() }
+            } else if state.count == 0 {
+                ContentUnavailableView("No files indexed yet", systemImage: "folder",
+                                       description: Text("Rescan the selected folders to make them searchable."))
+                Button("Rescan Now") { state.refresh() }
+                    .disabled(!state.canRescan)
             } else if !state.hasSearch {
                 ContentUnavailableView("Search your files", systemImage: "magnifyingglass")
                 if state.hasSampleSource {
+                    Text("Try a sample query")
+                        .font(.system(size: 12))
+                        .foregroundStyle(LensDesign.textSecondary)
                     HStack {
                         Button("Thermocouple") { state.query = "thermocouple" }
                         Button("Attention") { state.query = "attention" }
                     }
                 }
+            } else if state.keywordSearching {
+                ProgressView("Searching filenames…")
             } else if state.searching {
                 ProgressView("Searching by meaning…")
             } else {

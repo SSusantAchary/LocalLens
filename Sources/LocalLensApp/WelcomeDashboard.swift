@@ -38,6 +38,10 @@ struct WelcomeDashboard: View {
             .padding(.bottom, 24)
 
             VStack(spacing: 2) {
+                SidebarRow(title: "Search", icon: "magnifyingglass", selected: false) {
+                    state.openSearch()
+                }
+                Divider().overlay(LensDesign.divider).padding(.vertical, 4)
                 ForEach(WorkspacePage.allCases) { page in
                     SidebarRow(title: page.rawValue, icon: page.icon, selected: state.page == page) {
                         state.page = page
@@ -160,7 +164,7 @@ struct WelcomeDashboard: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "magnifyingglass").font(.system(size: 11, weight: .semibold))
-                            Text("Open Search").font(.system(size: 12, weight: .semibold))
+                            Text("Search Files").font(.system(size: 12, weight: .semibold))
                         }
                         .foregroundStyle(.white)
                         .padding(.horizontal, 14)
@@ -170,10 +174,13 @@ struct WelcomeDashboard: View {
                     .buttonStyle(.plain)
                 }
                 .padding(.top, 4)
+                Text("Type a filename or a phrase. Results update as you type.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color(hex: 0x4A4E58).opacity(0.75))
             }
             .padding(28)
         }
-        .frame(height: 245)
+        .frame(height: 265)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(LensDesign.cardStroke)
@@ -244,6 +251,7 @@ struct WelcomeDashboard: View {
                     }
                 }
             }
+            indexingStatusRow
             HStack(spacing: 8) {
                 Button("Add Folder…") { state.chooseFolder() }
                     .buttonStyle(.bordered)
@@ -253,6 +261,11 @@ struct WelcomeDashboard: View {
                     .controlSize(.small)
                     .disabled(state.preparingSamples)
                 Spacer()
+                if state.indexing {
+                    Button("Pause") { state.pauseIndexing() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
                 Button {
                     state.refresh()
                 } label: {
@@ -260,8 +273,44 @@ struct WelcomeDashboard: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(state.indexing || state.isPaused || state.sources.isEmpty)
+                .disabled(!state.canRescan)
+                .help(state.rescanHint ?? "Scan the selected folders again.")
             }
+        }
+    }
+
+    private var indexingStatusRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 8, height: 8)
+                Text(state.indexingStatusText)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(LensDesign.textSecondary)
+                Spacer()
+                if state.isPaused {
+                    Button("Resume") { state.resumeIndexing() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            }
+            if case .indexing(let processed, let total) = state.indexingPhase, total > 0 {
+                ProgressView(value: Double(processed), total: Double(total))
+                    .progressViewStyle(.linear)
+                    .tint(LensDesign.accent)
+            }
+        }
+        .padding(10)
+        .background(LensDesign.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private var statusColor: Color {
+        switch state.indexingPhase {
+        case .ready: LensDesign.sageGreen
+        case .paused: .orange
+        case .noSources: LensDesign.textTertiary
+        default: LensDesign.accent
         }
     }
 

@@ -35,10 +35,19 @@ struct SearchOverlay: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            BrandMark(size: 30)
-            Text("LocalLens")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.white)
+            Button {
+                state.closeWorkspace()
+                dismiss()
+            } label: {
+                HStack(spacing: 10) {
+                    BrandMark(size: 30)
+                    Text("LocalLens")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+            }
+            .buttonStyle(.plain)
+            .help("Go to Home")
             Rectangle().fill(.white.opacity(0.18)).frame(width: 1, height: 18)
             Text("AI search for your local files")
                 .font(.system(size: 12))
@@ -71,8 +80,7 @@ struct SearchOverlay: View {
                 .foregroundStyle(.white)
                 .focused($focused)
                 .onSubmit {
-                    state.openSelected()
-                    dismiss()
+                    if state.openSelected() { dismiss() }
                 }
                 .onKeyPress(.upArrow) { state.moveSelection(-1); return .handled }
                 .onKeyPress(.downArrow) { state.moveSelection(1); return .handled }
@@ -150,6 +158,23 @@ struct SearchOverlay: View {
                         Button("Try Sample Files") { state.trySampleFiles(); dismiss() }
                     }
                     .buttonStyle(.bordered)
+                } else if state.count == 0 && state.indexing {
+                    ProgressView().controlSize(.small)
+                    Text(state.indexingStatusText).font(.system(size: 12)).foregroundStyle(.white.opacity(0.6))
+                } else if state.count == 0 && state.isPaused {
+                    Image(systemName: "pause.circle").font(.system(size: 24)).foregroundStyle(.white.opacity(0.4))
+                    Text("Indexing paused").font(.system(size: 13)).foregroundStyle(.white.opacity(0.7))
+                    Button("Resume") { state.resumeIndexing() }
+                        .buttonStyle(.bordered)
+                } else if state.count == 0 {
+                    Image(systemName: "folder").font(.system(size: 24)).foregroundStyle(.white.opacity(0.4))
+                    Text("No files indexed yet").font(.system(size: 13)).foregroundStyle(.white.opacity(0.7))
+                    Button("Rescan Now") { state.refresh() }
+                        .buttonStyle(.bordered)
+                        .disabled(!state.canRescan)
+                } else if state.keywordSearching {
+                    ProgressView().controlSize(.small)
+                    Text("Searching filenames…").font(.system(size: 12)).foregroundStyle(.white.opacity(0.6))
                 } else if state.searching {
                     ProgressView().controlSize(.small)
                     Text("Searching by meaning…").font(.system(size: 12)).foregroundStyle(.white.opacity(0.6))
@@ -171,11 +196,10 @@ struct SearchOverlay: View {
                                 .onTapGesture { state.select(hit) }
                                 .onTapGesture(count: 2) {
                                     state.select(hit)
-                                    state.openSelected()
-                                    dismiss()
+                                    if state.openSelected() { dismiss() }
                                 }
                                 .contextMenu {
-                                    Button("Open") { state.select(hit); state.openSelected(); dismiss() }
+                                    Button("Open") { state.select(hit); if state.openSelected() { dismiss() } }
                                     Button("Quick Look") { Task { quickLook = await state.previewItem(for: hit) } }
                                     Button("Show in Finder") { state.select(hit); state.openSelected(reveal: true) }
                                     Button("Copy Path") { state.copyPath(of: hit) }
@@ -199,6 +223,10 @@ struct SearchOverlay: View {
             hint(["⌘", "→"], "Quick Look")
             hint(["↑", "↓"], "Navigate")
             Spacer()
+            Text(state.indexingStatusText)
+                .font(.system(size: 10))
+                .foregroundStyle(.white.opacity(0.5))
+                .lineLimit(1)
             Text("Powered by MLX-One")
                 .font(.system(size: 10))
                 .foregroundStyle(.white.opacity(0.5))

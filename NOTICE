@@ -1,5 +1,9 @@
 LocalLens
 Copyright 2026 LocalLens contributors
 
-Powered by MLX-One, https://github.com/SSusantAchary/mlx-one
-Third-party licenses and reference acknowledgments are listed in docs/THIRD_PARTY_LICENSES.md.
+LocalLens is an independent project.
+
+Powered by MLX-One, https://github.com/SSusantAchary/mlx-one (Apache 2.0)
+Uses MLX, https://github.com/ml-explore/mlx (MIT)
+Uses BGE-small-en-v1.5, https://huggingface.co/BAAI/bge-small-en-v1.5 (MIT)
+Bundles a Python 3.12 runtime and its dependencies under their respective licenses.

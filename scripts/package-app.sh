@@ -16,7 +16,6 @@ install -m 644 "$project/LICENSE" "$project/NOTICE" "$app/Contents/Resources/"
 install -m 644 "$project/Worker/ModelManifest.json" "$runtime_assets/worker/ModelManifest.json"
 install -m 644 "$project/Worker/mlx_one_worker/main.py" "$runtime_assets/worker/mlx_one_worker/main.py"
 install -m 644 "$project/Worker/arm64-requirements.lock" "$app/Contents/Resources/arm64-requirements.lock"
-install -m 644 "$project/docs/THIRD_PARTY_LICENSES.md" "$app/Contents/Resources/THIRD_PARTY_LICENSES.md"
 ditto "$runtime" "$runtime_assets/python"
 ditto "$project/Resources/Demo" "$resources/Demo"
 app_bytes="$(du -sk "$runtime_assets/python" | awk '{printf "%.0f", $1 * 1024}')"
@@ -34,7 +33,7 @@ cat > "$app/Contents/Resources/RuntimeManifest.json" <<JSON
     "models": ["BERT"],
     "allocatedRuntimeBytes": $app_bytes,
     "dependencyHashes": "arm64-requirements.lock",
-    "licenses": "THIRD_PARTY_LICENSES.md"
+    "licenses": "NOTICE"
 }
 JSON
 # Local builds use an ad hoc signature. A configured Developer ID enables hardened-runtime signing.

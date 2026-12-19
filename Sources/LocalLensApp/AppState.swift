@@ -55,6 +55,15 @@ enum SortOrder: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
+enum IndexingPhase: Equatable {
+    case noSources
+    case scanning
+    case indexing(processed: Int, total: Int)
+    case embedding
+    case paused
+    case ready
+}
+
 struct Collection: Codable, Identifiable, Hashable, Sendable {
     var id = UUID()
     var name: String
@@ -107,10 +116,14 @@ final class AppState {
     var indexing = false
     var preparingSamples = false
     var searching = false
+    var keywordSearching = false
     var installing = false
     var isPaused = false
     var currentSource: String?
     var indexProgress: IndexProgress?
+    var focusRequest = 0
+    private var queryGeneration = 0
+    private var semanticGeneration = 0
     var storageBytes: Int64?
     var downloadedModelBytes: Int64?
     var pendingRemoval: Source?
@@ -158,6 +171,45 @@ final class AppState {
     var hasSearch: Bool {
         !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || fileType != .all || sourceFilter != nil
             || timeFilter != .anytime
+    }
+
+    var indexingPhase: IndexingPhase {
+        if sources.isEmpty { return .noSources }
+        if isPaused { return .paused }
+        if indexing {
+            if let progress = indexProgress {
+                if progress.embedding { return .embedding }
+                if progress.total > 0 { return .indexing(processed: progress.processed, total: progress.total) }
+            }
+            return .scanning
+        }
+        return .ready
+    }
+
+    var indexingStatusText: String {
+        switch indexingPhase {
+        case .noSources:
+            return "No folders indexed"
+        case .scanning:
+            return currentSource.map { "Scanning \($0)…" } ?? "Scanning folders…"
+        case .indexing(let processed, let total):
+            return "Indexing \(processed.formatted()) of \(total.formatted()) files"
+        case .embedding:
+            return "Preparing semantic search…"
+        case .paused:
+            return "Indexing paused"
+        case .ready:
+            return "\(count.formatted()) files searchable"
+        }
+    }
+
+    var canRescan: Bool { !indexing && !isPaused && !sources.isEmpty }
+
+    var rescanHint: String? {
+        if sources.isEmpty { return "Add a folder first." }
+        if indexing { return "A scan is already running." }
+        if isPaused { return "Resume indexing to scan again." }
+        return nil
     }
 
     var libraryFilter: LibraryFilter {
@@ -233,6 +285,7 @@ final class AppState {
     func openSearch() {
         showingWelcome = false
         workspaceMode = .search
+        focusRequest += 1
     }
 
     func openDocument(_ hit: SearchHit) {
@@ -450,7 +503,7 @@ final class AppState {
                                     self.sampleQueryPending = false
                                     self.query = "thermocouple"
                                 } else if self.relatedTo == nil {
-                                    self.submitSearch()
+                                    self.refreshKeywordResults()
                                 }
                             }
                         }
@@ -471,7 +524,9 @@ final class AppState {
                 sampleQueryPending = false
                 if query.isEmpty { query = "thermocouple" }
                 else { submitSearch() }
-            } else if relatedTo == nil { submitSearch() }
+            } else if relatedTo == nil {
+                submitSearch()
+            }
             if workspaceMode == .media { submitMediaSearch() }
         }
     }
@@ -575,8 +630,11 @@ final class AppState {
         select(list[min(max(0, current + amount), list.count - 1)])
     }
 
-    func openSelected(reveal: Bool = false) {
-        guard let hit = selectedHit, let search else { return }
+    @discardableResult
+    func openSelected(reveal: Bool = false) -> Bool {
+        guard let hit = selectedHit,
+              filteredHits.contains(where: { $0.id == hit.id }),
+              let search else { return false }
         Task {
             do {
                 let url = try await search.verifiedURL(for: hit)
@@ -587,6 +645,7 @@ final class AppState {
                 }
             } catch { notice = error.localizedDescription }
         }
+        return true
     }
 
     func copyPath(of hit: SearchHit) {
@@ -632,27 +691,47 @@ final class AppState {
         } catch { notice = error.localizedDescription }
     }
 
+    private func refreshKeywordResults() {
+        guard let search else { return }
+        let typed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scope = SearchScope(type: fileType, source: sourceFilter, after: timeFilter.since)
+        guard !typed.isEmpty || scope.isFiltered else { return }
+        let generation = queryGeneration
+        Task {
+            guard let exact = try? await search.keyword(typed, scope: scope) else { return }
+            guard generation == queryGeneration, !searching, semanticGeneration != generation else { return }
+            apply(exact)
+        }
+    }
+
     private func submitSearch() {
         queryTask?.cancel()
+        queryGeneration += 1
+        let generation = queryGeneration
         relatedTo = nil
         let typed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let scope = SearchScope(type: fileType, source: sourceFilter, after: timeFilter.since)
         let mode = mode
         queryIssue = nil
         guard let search, !typed.isEmpty || scope.isFiltered else {
-            hits = []; selected = nil; previewURL = nil; searching = false
+            hits = []; selected = nil; previewURL = nil; searching = false; keywordSearching = false
             return
         }
         queryTask = Task {
             do {
+                keywordSearching = true
                 searching = false
                 let exact = try await search.keyword(typed, scope: scope)
                 try Task.checkCancellation()
+                guard generation == queryGeneration else { return }
+                keywordSearching = false
                 apply(exact)
                 guard mode != .keyword, modelInstalled, !typed.isEmpty else { return }
             } catch is CancellationError {
+                if generation == queryGeneration { keywordSearching = false }
                 return
             } catch {
+                if generation == queryGeneration { keywordSearching = false }
                 guard !Task.isCancelled else { return }
                 apply([])
                 queryIssue = error.localizedDescription
@@ -663,7 +742,9 @@ final class AppState {
                 try await Task.sleep(for: .milliseconds(250))
                 let blended = try await search.search(typed, semanticOnly: mode == .meaning, scope: scope)
                 try Task.checkCancellation()
+                guard generation == queryGeneration else { return }
                 apply(blended)
+                semanticGeneration = generation
                 searching = false
                 semanticStatus = nil
             } catch {

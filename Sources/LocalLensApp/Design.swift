@@ -460,6 +460,7 @@ struct SearchFieldView: View {
     @Binding var text: String
     var placeholder = "Search anything on your Mac…"
     var large = true
+    var focusTrigger = 0
     var onSubmit: (() -> Void)?
     @FocusState private var focused: Bool
 
@@ -495,6 +496,7 @@ struct SearchFieldView: View {
                               lineWidth: focused ? 1.5 : 1)
         }
         .onAppear { if large { focused = true } }
+        .onChange(of: focusTrigger) { _, _ in focused = true }
     }
 }
 
